@@ -1,0 +1,22 @@
+# Секреты
+.env
+*.token
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.pyc
+
+# Node (на случай сборки фронтенда)
+node_modules/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
