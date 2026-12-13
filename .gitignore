@@ -20,3 +20,8 @@ node_modules/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# База лимитов и оплат
+bot.sqlite3
+bot.sqlite3-wal
+bot.sqlite3-shm

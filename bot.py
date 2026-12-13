@@ -5,7 +5,9 @@
 - ответы генерирует DeepSeek (openai-совместимый клиент + ProxyAPI);
 - хранится история последних 10 сообщений пользователя;
 - пока модель думает, показывается статус «печатает...»;
-- длинные ответы автоматически разбиваются под лимит Telegram (4096 символов).
+- длинные ответы автоматически разбиваются под лимит Telegram (4096 символов);
+- монетизация: 5 бесплатных сообщений в день на пользователя (SQLite),
+  дальше — подписка за Telegram Stars (storage.py + telegram_stars.py).
 """
 
 import logging
@@ -14,7 +16,12 @@ from collections import defaultdict, deque
 
 import telebot
 from dotenv import load_dotenv
-from telebot import apihelper
+from telebot import ContinueHandling, apihelper
+
+# --- БЛОК 1: монетизация (новые модули, логику ИИ они не трогают) -----------
+import storage
+import telegram_stars as stars
+from monetization import approved_filter, make_limit_guard
 
 try:  # openai>=1.0
     from openai import OpenAI
@@ -28,6 +35,17 @@ BOT_PROXY = os.getenv("BOT_PROXY", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.proxyapi.ru/v1").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "deepseek/deepseek-chat").strip()
+
+# --- БЛОК 2: настройки лимитов и админов ------------------------------------
+# ADMIN_IDS="123456789,987654321" — эти пользователи без лимитов и без оплаты.
+ADMIN_IDS: set[int] = {
+    int(part)
+    for part in os.getenv("ADMIN_IDS", "").replace(";", ",").split(",")
+    if part.strip().lstrip("-").isdigit()
+}
+
+# Бесплатных сообщений в день (из .env, по умолчанию 5).
+storage.FREE_DAILY_LIMIT = int(os.getenv("FREE_DAILY_LIMIT", "5").strip() or 5)
 
 # Лимит одного сообщения Telegram и запас под разбиение длинных ответов.
 TELEGRAM_LIMIT = 4096
@@ -74,6 +92,13 @@ if BOT_PROXY:
 
 bot = telebot.TeleBot(BOT_TOKEN)
 ai = build_ai_client()
+
+# --- БЛОК 3: база лимитов и оплат ------------------------------------------
+# Создаёт bot.sqlite3 с таблицей users(user_id, last_date, used_today, is_paid).
+storage.init_db()
+
+# Регистрируем платежи: /pay, callback-кнопки, pre_checkout_query, successful_payment.
+stars.register_payment_handlers(bot, admin_ids=ADMIN_IDS)
 
 
 def split_message(text: str, limit: int = SAFE_CHUNK) -> list[str]:
@@ -156,7 +181,53 @@ def handle_reset(message) -> None:
     )
 
 
-@bot.message_handler(func=lambda message: True, content_types=["text"])
+# --- БЛОК 4: команды монетизации (не мешают ИИ и истории) -------------------
+@bot.message_handler(commands=["status", "limit"])
+def handle_status(message) -> None:
+    """Показывает остаток бесплатных сообщений или статус платного доступа."""
+    user_id = message.from_user.id
+    # read_status, а не check_access: просмотр статуса не тратит сообщение.
+    status = storage.read_status(user_id, is_admin=user_id in ADMIN_IDS)
+
+    if status.is_admin:
+        bot.send_message(message.chat.id, "👑 Админский доступ: лимитов и оплаты нет.")
+        return
+
+    if status.is_paid:
+        bot.send_message(
+            message.chat.id,
+            f"✅ Платный доступ активен до {status.paid_until}.\n"
+            f"Бонусных сообщений: {status.bonus_messages}.",
+        )
+        return
+
+    bot.send_message(
+        message.chat.id,
+        f"📊 Бесплатных сообщений сегодня: {status.free_left} из {status.free_limit}.\n"
+        f"Использовано: {status.used_today}.\n\n"
+        f"Команда /pay — снять лимит за ⭐.",
+    )
+
+
+# --- БЛОК 5: привратник лимитов ПЕРЕД основным хэндлером текста -------------
+# pyTelegramBotAPI перебирает хэндлеры в порядке РЕГИСТРАЦИИ, а `func=` — это
+# фильтр, чей результат вычисляется один раз при создании хэндлера и потому
+# не может сам по себе «то разрешать, то запрещать». Поэтому:
+#   1) фильтр make_limit_guard() проверяет лимит при каждом сообщении;
+#      если лимит исчерпан — он сам отправляет сообщение с inline-кнопкой
+#      оплаты и не помечает сообщение, поэтому запрос к ИИ не тратится;
+#      если можно — помечает сообщение меткой GATE_FLAG;
+#   2) handle_limit_guard() возвращает ContinueHandling(), передавая сообщение
+#      следующему хэндлеру;
+#   3) у handle_text фильтр approved_filter() пропускает только помеченные
+#      сообщения. Тело хэндлера с логикой ИИ и истории НЕ изменено.
+@bot.message_handler(func=make_limit_guard(bot, ADMIN_IDS, stars), content_types=["text"])
+def handle_limit_guard(message):
+    """Хэндлер-привратник: передаёт разрешённое сообщение в handle_text."""
+    return ContinueHandling()
+
+
+@bot.message_handler(func=approved_filter, content_types=["text"])
 def handle_text(message) -> None:
     user_text = (message.text or "").strip()
     if not user_text:
@@ -173,4 +244,13 @@ def handle_text(message) -> None:
 
 if __name__ == "__main__":
     logger.info("Бот подключён к прокси %s и слушает команды...", BOT_PROXY or "без прокси")
+    logger.info(
+        "Монетизация: бесплатно %s сообщений/день, оплата %s ⭐ за +%s сообщений на %s дней, админов: %s, база: %s",
+        storage.FREE_DAILY_LIMIT,
+        stars.STARS_PRICE,
+        stars.PAID_MESSAGES,
+        stars.PAID_DAYS,
+        len(ADMIN_IDS),
+        storage.stats(),
+    )
     bot.infinity_polling(timeout=30, long_polling_timeout=25)

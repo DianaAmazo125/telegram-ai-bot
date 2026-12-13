@@ -3,3 +3,5 @@ python-dotenv>=1.0
 openai>=1.40
 requests[socks]>=2.31
 PySocks>=1.7.1
+# База таймзон для zoneinfo (нужна на Windows, чтобы лимит сбрасывался по МСК)
+tzdata>=2024.1
